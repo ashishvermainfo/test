@@ -861,11 +861,42 @@ async function sendOneGmail(gmail, row) {
     hdr.push('In-Reply-To: ' + irt);
     hdr.push('References: ' + (refs || irt));
   }
-  hdr.push('Content-Type: text/html; charset=UTF-8');
-  hdr.push('Content-Transfer-Encoding: base64');
-
+  const wrapB64 = (s) => (s.match(/.{1,76}/g) || [s]).join('\r\n');
   const b64body = Buffer.from(body, 'utf8').toString('base64');
-  const raw = hdr.join('\r\n') + '\r\n\r\n' + (b64body.match(/.{1,76}/g) || [b64body]).join('\r\n');
+  const atts = (Array.isArray(row.attachments) ? row.attachments : [])
+    .filter((a) => a && typeof a === 'object' && a.content != null && String(a.content) !== '');
+
+  let raw = '';
+  if (atts.length > 0) {
+    const boundary = 'mix_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2);
+    hdr.push('Content-Type: multipart/mixed; boundary="' + boundary + '"');
+    const parts = [
+      '--' + boundary + '\r\n' +
+      'Content-Type: text/html; charset=UTF-8\r\n' +
+      'Content-Transfer-Encoding: base64\r\n\r\n' +
+      wrapB64(b64body),
+    ];
+    for (const att of atts) {
+      const fname = String(att.filename || att.name || 'attachment').replace(/["\r\n]/g, '') || 'attachment';
+      const mime = String(att.contentType || att.mimeType || att.type || 'application/octet-stream').replace(/[\r\n]/g, '') || 'application/octet-stream';
+      const attB64 = String(att.encoding || '').toLowerCase() === 'base64'
+        ? String(att.content).replace(/\s+/g, '')
+        : Buffer.from(String(att.content), 'utf8').toString('base64');
+      parts.push(
+        '--' + boundary + '\r\n' +
+        'Content-Type: ' + mime + '; name="' + fname + '"\r\n' +
+        'Content-Disposition: attachment; filename="' + fname + '"\r\n' +
+        'Content-Transfer-Encoding: base64\r\n\r\n' +
+        wrapB64(attB64)
+      );
+    }
+    parts.push('--' + boundary + '--');
+    raw = hdr.join('\r\n') + '\r\n\r\n' + parts.join('\r\n');
+  } else {
+    hdr.push('Content-Type: text/html; charset=UTF-8');
+    hdr.push('Content-Transfer-Encoding: base64');
+    raw = hdr.join('\r\n') + '\r\n\r\n' + wrapB64(b64body);
+  }
 
   const payload = { raw: toBase64Url(raw) };
   if (mailType === 'reply' && threadId) payload.threadId = threadId;
