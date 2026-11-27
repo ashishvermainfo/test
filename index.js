@@ -813,6 +813,72 @@ function gmailHdr(headers, name) {
   return '';
 }
 
+function parseHeaderParam(hdrVal, paramName) {
+  const s = String(hdrVal || '');
+  const re = new RegExp(paramName + '\\*?=\\s*(?:"([^"]*)"|([^;\\r\\n]+))', 'i');
+  const m = s.match(re);
+  if (!m) return '';
+  let val = (m[1] != null ? m[1] : m[2] || '').trim();
+  if (/^utf-8''/i.test(val)) {
+    try {
+      val = decodeURIComponent(val.replace(/^utf-8''/i, ''));
+    } catch (_) { }
+  }
+  return val;
+}
+
+function extractGmailParts(payload) {
+  let html = '';
+  let plain = '';
+  const atts = [];
+
+  const walk = (part) => {
+    if (!part) return;
+    const mime = String(part.mimeType || '').toLowerCase();
+    const headers = Array.isArray(part.headers) ? part.headers : [];
+    const cidRaw = gmailHdr(headers, 'Content-ID') || gmailHdr(headers, 'X-Attachment-Id');
+    const cleanCid = cidRaw.replace(/^<|>$/g, '').trim();
+    const disp = gmailHdr(headers, 'Content-Disposition');
+    const ct = gmailHdr(headers, 'Content-Type');
+    const dispName = parseHeaderParam(disp, 'filename');
+    const ctName = parseHeaderParam(ct, 'name');
+    const fn = String(part.filename || dispName || ctName || '').trim();
+    const attId = String((part.body && part.body.attachmentId) || '');
+    const isMultipart = mime.startsWith('multipart/');
+    const isAttachment = !isMultipart && Boolean(
+      fn ||
+      attId ||
+      cleanCid ||
+      /^attachment\b/i.test(disp.trim()) ||
+      (mime && mime !== 'text/plain' && mime !== 'text/html')
+    );
+
+    if (!isAttachment && part.body && part.body.data) {
+      let s = String(part.body.data).replace(/-/g, '+').replace(/_/g, '/');
+      while (s.length % 4) s += '=';
+      const text = Buffer.from(s, 'base64').toString('utf8');
+      if (mime === 'text/html') html = html ? (html + '<br>' + text) : text;
+      if (mime === 'text/plain') plain = plain ? (plain + '\n' + text) : text;
+    }
+
+    if (isAttachment) {
+      const fallbackName = mime === 'text/csv' ? 'attachment.csv' : 'attachment';
+      atts.push({
+        id: attId,
+        filename: fn || cleanCid || fallbackName,
+        mimeType: part.mimeType || 'application/octet-stream',
+        size: Number((part.body && part.body.size) || 0),
+        cid: cleanCid,
+      });
+    }
+
+    for (const p of part.parts || []) walk(p);
+  };
+
+  walk(payload);
+  return { html, plain, atts };
+}
+
 /**
  * One mail via Gmail API (new | reply). Same idea as PHP send_mail_dispatch.
  */
@@ -846,7 +912,7 @@ async function sendOneGmail(gmail, row) {
   };
 
   if (!orderId || !toList.length || !subject || !body.replace(/<[^>]*>/g, '').trim()) {
-    return { ...base, ok: false, thread_id: threadId, msg_id: '', rfc_message_id: '', error: 'order_id/to/subject/body required' };
+    return { ...base, ok: false, thread_id: threadId, msg_id: '', rfc_message_id: '', attachments: [], attachments_json: '[]', error: 'order_id/to/subject/body required' };
   }
 
   const hdr = [
@@ -865,6 +931,7 @@ async function sendOneGmail(gmail, row) {
   const b64body = Buffer.from(body, 'utf8').toString('base64');
   const atts = (Array.isArray(row.attachments) ? row.attachments : [])
     .filter((a) => a && typeof a === 'object' && a.content != null && String(a.content) !== '');
+  const attMetaFallback = [];
 
   let raw = '';
   if (atts.length > 0) {
@@ -882,6 +949,13 @@ async function sendOneGmail(gmail, row) {
       const attB64 = String(att.encoding || '').toLowerCase() === 'base64'
         ? String(att.content).replace(/\s+/g, '')
         : Buffer.from(String(att.content), 'utf8').toString('base64');
+      attMetaFallback.push({
+        id: '',
+        filename: fname,
+        mimeType: mime,
+        size: Buffer.from(attB64, 'base64').length,
+        cid: '',
+      });
       parts.push(
         '--' + boundary + '\r\n' +
         'Content-Type: ' + mime + '; name="' + fname + '"\r\n' +
@@ -905,15 +979,19 @@ async function sendOneGmail(gmail, row) {
   const msgId = String((sent.data && sent.data.id) || '');
   threadId = String((sent.data && sent.data.threadId) || threadId);
   if (!msgId) {
-    return { ...base, ok: false, thread_id: threadId, msg_id: '', rfc_message_id: '', error: 'No message id from Gmail' };
+    return { ...base, ok: false, thread_id: threadId, msg_id: '', rfc_message_id: '', attachments: [], attachments_json: '[]', error: 'No message id from Gmail' };
   }
 
   let rfc = '';
+  let sentAtts = [];
   try {
     const full = await gmail.users.messages.get({ userId: 'me', id: msgId, format: 'full' });
     const headers = (full.data && full.data.payload && full.data.payload.headers) || [];
     rfc = gmailHdr(headers, 'Message-ID');
+    sentAtts = extractGmailParts(full.data && full.data.payload).atts;
   } catch (_) { }
+
+  const finalAtts = sentAtts.length ? sentAtts : attMetaFallback;
 
   return {
     ...base,
@@ -921,6 +999,8 @@ async function sendOneGmail(gmail, row) {
     thread_id: threadId,
     msg_id: msgId,
     rfc_message_id: rfc,
+    attachments: finalAtts,
+    attachments_json: JSON.stringify(finalAtts),
     error: '',
   };
 }
@@ -954,6 +1034,8 @@ async function sendMailJob(ordersIn, type) {
         mail_cc: String(row.cc || ''),
         mail_bcc: String(row.bcc || ''),
         mail_from: MY_EMAIL,
+        attachments: [],
+        attachments_json: '[]',
         error: e.message || 'send failed',
       });
     }
@@ -1068,57 +1150,8 @@ app.post('/gmailwebhook', async (req, res) => {
       if (!msg || !msg.id) continue;
 
       const headers = (msg.payload && msg.payload.headers) || [];
-      const hdr = (name) => {
-        const n = name.toLowerCase();
-        for (const h of headers) {
-          if (String(h.name || '').toLowerCase() === n) return String(h.value || '');
-        }
-        return '';
-      };
-
-      let html = '';
-      let plain = '';
-      const atts = [];
-
-      const walk = (part) => {
-        if (!part) return;
-        const mime = String(part.mimeType || '').toLowerCase();
-        const headers = Array.isArray(part.headers) ? part.headers : [];
-        const getPartHdr = (hName) => {
-          const hn = hName.toLowerCase();
-          for (const h of headers) {
-            if (String(h.name || '').toLowerCase() === hn) return String(h.value || '');
-          }
-          return '';
-        };
-
-        const cidRaw = getPartHdr('Content-ID') || getPartHdr('X-Attachment-Id');
-        const cleanCid = cidRaw.replace(/^<|>$/g, '').trim();
-
-        // 1) Text / HTML body extraction
-        if (part.body && part.body.data && !part.filename && !cleanCid) {
-          let s = String(part.body.data).replace(/-/g, '+').replace(/_/g, '/');
-          while (s.length % 4) s += '=';
-          const text = Buffer.from(s, 'base64').toString('utf8');
-          if (mime === 'text/html') html = html ? (html + '<br>' + text) : text;
-          if (mime === 'text/plain') plain = plain ? (plain + '\n' + text) : text;
-        }
-
-        // 2) Attachments & Inline Images extraction
-        if (part.filename || (part.body && part.body.attachmentId) || cleanCid) {
-          const fn = String(part.filename || cleanCid || 'attachment').trim();
-          atts.push({
-            id: String((part.body && part.body.attachmentId) || ''),
-            filename: fn,
-            mimeType: part.mimeType || 'application/octet-stream',
-            size: Number((part.body && part.body.size) || 0),
-            cid: cleanCid,
-          });
-        }
-
-        for (const p of part.parts || []) walk(p);
-      };
-      walk(msg.payload);
+      const hdr = (name) => gmailHdr(headers, name);
+      const { html, plain, atts } = extractGmailParts(msg.payload);
 
       let body = html || '';
       if (!body && plain) {
