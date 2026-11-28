@@ -1921,122 +1921,86 @@ async function sendFcmNotification(payload = {}) {
 
 const fcm_notification = sendFcmNotification;
 
-// -------------------------------------------------------------
-// POST /app-cart & /app-cart-notification: Send FCM push & Firestore SMS in background
-// -------------------------------------------------------------
+// Shared SMS queue: sends to Firestore per salesperson with 1 sec delay between repeats
+async function sendSmsQueue(items, defaultSmsBody = '') {
+  if (!Array.isArray(items) || items.length === 0) return;
+
+  const spMap = {};
+  const seenPairs = new Set();
+
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    let sp = String(item.salesperson_no || item.phone_no || '').replace(/\D+/g, '');
+    if (sp.length === 12 && sp.startsWith('91')) sp = sp.slice(2);
+
+    let cust = String(item.customer_no || item.sms_to || item.mobile || '').replace(/\D+/g, '');
+    if (cust.length === 12 && cust.startsWith('91')) cust = cust.slice(2);
+
+    const msgBody = String(item.sms_body || defaultSmsBody || '').trim();
+    if (sp.length === 10 && cust.length === 10 && msgBody) {
+      const key = `${sp}_${cust}_${msgBody}`;
+      if (!seenPairs.has(key)) {
+        seenPairs.add(key);
+        if (!spMap[sp]) spMap[sp] = [];
+        spMap[sp].push({ cust, msgBody });
+      }
+    }
+  }
+
+  const spList = Object.keys(spMap);
+  const maxRounds = spList.reduce((m, sp) => Math.max(m, spMap[sp].length), 0);
+
+  for (let round = 0; round < maxRounds; round++) {
+    const tasks = [];
+    for (const sp of spList) {
+      if (round < spMap[sp].length) {
+        const { cust, msgBody } = spMap[sp][round];
+        tasks.push(
+          firestore.collection('users').doc(sp).collection('sendmsg').doc('send')
+            .set({ SmsBody: msgBody, SmsTo: cust, send: 'yes' })
+            .catch((err) => console.error(`[sms] Failed SP ${sp} -> ${cust}:`, err.message))
+        );
+      }
+    }
+    await Promise.all(tasks);
+    if (round < maxRounds - 1) {
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+  }
+}
+
+// POST /app-cart & /app-cart-notification: FCM push + SMS
 async function processAppCartNotificationsBackground(items, options = {}) {
   try {
-    if (!Array.isArray(items) || items.length === 0) {
-      return;
-    }
-
+    if (!Array.isArray(items) || items.length === 0) return;
     const smsBody = options.sms_body || 'You have items in your Restinfoot cart. Complete your order whenever you\'re ready.\n\nComplete order now\nhttps://restinfoot.com/shop?checkout=true';
-
-    // 1) FCM Push Notification (send payload directly as sent)
     try {
       await sendFcmNotification(options);
     } catch (fcmErr) {
       console.error('[app-cart] FCM notification error:', fcmErr.message);
     }
-
-    // 2) SMS send via Firestore with 1 sec delay between repeat sends for the SAME salesperson
-    const spMap = {};
-    const seenPairs = new Set();
-
-    for (const item of items) {
-      const spRaw = String(item.salesperson_no || item.salesperson_phone || item.phone_no || '').replace(/\D+/g, '');
-      const custRaw = String(item.customer_no || item.customer_phone || item.mobile || '').replace(/\D+/g, '');
-
-      let sp = spRaw;
-      if (sp.length === 12 && sp.startsWith('91')) sp = sp.slice(2);
-
-      let cust = custRaw;
-      if (cust.length === 12 && cust.startsWith('91')) cust = cust.slice(2);
-
-      if (sp.length === 10 && cust.length === 10) {
-        const pairKey = `${sp}_${cust}`;
-        if (!seenPairs.has(pairKey)) {
-          seenPairs.add(pairKey);
-          if (!spMap[sp]) {
-            spMap[sp] = [];
-          }
-          spMap[sp].push(cust);
-        }
-      }
-    }
-
-    const spList = Object.keys(spMap);
-    let maxRounds = 0;
-    for (const sp of spList) {
-      if (spMap[sp].length > maxRounds) {
-        maxRounds = spMap[sp].length;
-      }
-    }
-
-    console.log(`[app-cart] Starting SMS send for ${spList.length} salespersons across max ${maxRounds} rounds`);
-
-    for (let round = 0; round < maxRounds; round++) {
-      const sendPromises = [];
-
-      for (const sp of spList) {
-        if (round < spMap[sp].length) {
-          const custPhone = spMap[sp][round];
-          const task = firestore
-            .collection('users')
-            .doc(sp)
-            .collection('sendmsg')
-            .doc('send')
-            .set({
-              SmsBody: smsBody,
-              SmsTo: custPhone,
-              send: 'yes',
-            })
-            .then(() => {
-              console.log(`[app-cart-sms] Sent to Firestore from SP ${sp} to Cust ${custPhone} (round ${round})`);
-            })
-            .catch((err) => {
-              console.error(`[app-cart-sms] Failed SP ${sp} to Cust ${custPhone}:`, err.message);
-            });
-
-          sendPromises.push(task);
-        }
-      }
-
-      await Promise.all(sendPromises);
-
-      // If another round follows, wait 1 sec so device has time before receiving next SMS request
-      if (round < maxRounds - 1) {
-        await new Promise((resolve) => setTimeout(resolve, 1000));
-      }
-    }
-
-    console.log('[app-cart] Completed background notifications & SMS');
+    await sendSmsQueue(items, smsBody);
   } catch (err) {
-    console.error('[app-cart] Fatal error in background processing:', err);
+    console.error('[app-cart] Fatal error:', err);
   }
 }
 
 app.post(['/app-cart', '/app-cart-notification'], (req, res) => {
-  try {
-    const body = req.body || {};
-    const items = Array.isArray(body)
-      ? body
-      : (Array.isArray(body.items) ? body.items : (Array.isArray(body.carts) ? body.carts : []));
+  const body = req.body || {};
+  const items = Array.isArray(body) ? body : (Array.isArray(body.items) ? body.items : (Array.isArray(body.carts) ? body.carts : []));
+  res.status(200).json({ success: true, message: 'Processing in background', count: items.length });
+  if (items.length > 0) runInBackground(processAppCartNotificationsBackground(items, body));
+});
 
-    // Immediate response
-    res.status(200).json({
-      success: true,
-      message: 'Processing in background',
-      count: items.length,
-    });
-
-    if (items.length > 0) {
-      runInBackground(processAppCartNotificationsBackground(items, body));
-    }
-  } catch (err) {
-    console.error('[app-cart] Request error:', err.message);
-    return res.status(200).json({ success: false, error: err.message });
+// POST /send_sms: Simple bulk SMS hook (array of { phone_no, sms_to, sms_body? } or { phone_no, sms_to: [...], sms_body })
+app.post(['/send_sms', '/send-sms'], (req, res) => {
+  const body = req.body || {};
+  let items = Array.isArray(body) ? body : (Array.isArray(body.items) ? body.items : []);
+  if (!items.length && Array.isArray(body.sms_to)) {
+    items = body.sms_to.map((to) => ({ phone_no: body.phone_no, sms_to: to }));
   }
+  res.status(200).json({ success: true, message: 'Processing SMS in background', count: items.length });
+  if (items.length > 0) runInBackground(sendSmsQueue(items, body.sms_body || ''));
 });
 
 // -------------------------------------------------------------
