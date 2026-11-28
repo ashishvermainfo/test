@@ -2012,24 +2012,20 @@ const PUSH_NOTIFICATION_ROUTES = [
   '/fcm_notification',
 ];
 
-async function handlePushNotification(req, res) {
-  try {
-    if (!req.body || typeof req.body !== 'object' || Object.keys(req.body).length === 0) {
-      return res.status(400).json({
-        success: false,
-        message: 'Request body cannot be empty.',
-      });
-    }
-
-    const result = await sendFcmNotification(req.body);
-    return res.status(result.success ? 200 : (result.status || 500)).json(result);
-  } catch (error) {
-    console.error('[FCM v1] Error:', error.message);
-    return res.status(500).json({
+function handlePushNotification(req, res) {
+  if (!req.body || typeof req.body !== 'object' || Object.keys(req.body).length === 0) {
+    return res.status(400).json({
       success: false,
-      message: error.message || 'Internal server error while sending push notification',
+      message: 'Request body cannot be empty.',
     });
   }
+
+  res.status(200).json({
+    success: true,
+    message: 'accepted',
+  });
+
+  runInBackground(sendFcmNotification(req.body));
 }
 
 app.post(PUSH_NOTIFICATION_ROUTES, handlePushNotification);
