@@ -17,6 +17,9 @@ app.use(express.urlencoded({ extended: true }));
 // ENV: GMAIL_CLIENT_ID, GMAIL_CLIENT_SECRET, GMAIL_REFRESH_TOKEN (+ FIRESTORE_* already)
 const MY_EMAIL = 'restinfootwholesale2024@gmail.com';
 const WP_HOOK = 'https://api.restinfoot.com/webhook/gmail-hook.php';
+const WP_WHATSAPP_HOOK = 'https://api.restinfoot.com/webhook/whatsapp-hook.php';
+const WA_TOKEN = 'EAAHQm8ijZBd8BTPYEk73UcwtwWZAx6F3fZCERf0tDjCZC5DeyC9WWK099iPXXPeaizMoIq9fqiZCGlZCUJf02QH3JybkmcdOv17DIis3KVT5XKg020c9iZCX21gRIc8fsfVK6q6xjUB24T7mwY2iOE8wgWT8MZAlANEpo1RZAkXw8MDrBujNidcN9OoiRGepnYKyCrwZDZD';
+const WA_VERIFY_TOKEN = '';
 
 const firestore = new Firestore({
   projectId: process.env.FIRESTORE_PROJECT_ID,
@@ -2035,6 +2038,215 @@ app.get(PUSH_NOTIFICATION_ROUTES, (req, res) => {
     message: 'FCM HTTP v1 Push Notification endpoint is ready. Send POST with FCM payload.',
     project_id: process.env.FIRESTORE_PROJECT_ID || 'not_configured',
   });
+});
+
+// -------------------------------------------------------------
+// WhatsApp Cloud API Webhook Receiver + Background Forwarder
+// Meta Callback URL: /whatsappwebhook (GET verify, POST events)
+// Forwards parsed messages (with media flags/metadata) & read/delivery statuses to WP hook
+// -------------------------------------------------------------
+const WHATSAPP_WEBHOOK_ROUTES = ['/whatsappwebhook', '/whatsapp-webhook', '/whatsapp'];
+
+function normalizeWaPhone(val) {
+  let d = String(val || '').replace(/\D+/g, '');
+  if (d.length === 10) d = '91' + d;
+  else if (d.length === 11 && d.startsWith('0')) d = '91' + d.slice(1);
+  return d;
+}
+
+function formatWaIstTimestamp(unixSec) {
+  const ms = Number(unixSec) > 0 ? Number(unixSec) * 1000 : Date.now();
+  return new Date(ms).toLocaleString('sv-SE', { timeZone: 'Asia/Kolkata' });
+}
+
+function parseWaIncomingMessage(m, contactsMap) {
+  const phone = normalizeWaPhone(m.from || '');
+  const wamid = String(m.id || '').trim();
+  if (!phone) return null;
+
+  const mtype = String(m.type || 'text').trim().toLowerCase() || 'text';
+  const tsRaw = Number(m.timestamp || 0);
+  const msgDt = formatWaIstTimestamp(tsRaw);
+  let replyToWamid = String((m.context && m.context.id) || '').trim();
+
+  let msgText = '';
+  let hasMedia = false;
+  let mediaId = '';
+  let attachmentName = '';
+  let mimeType = '';
+  let mediaSha256 = '';
+
+  if (mtype === 'text') {
+    msgText = String((m.text && m.text.body) || '');
+  } else if (['image', 'document', 'audio', 'video', 'sticker'].includes(mtype)) {
+    const obj = m[mtype] || {};
+    mediaId = String(obj.id || '').trim();
+    mimeType = String(obj.mime_type || '').trim();
+    attachmentName = String(obj.filename || '').trim();
+    msgText = String(obj.caption || '').trim();
+    mediaSha256 = String(obj.sha256 || '').trim();
+    hasMedia = Boolean(mediaId);
+    if (!attachmentName && mediaId) {
+      const ext = ((mimeType.split(';')[0].split('/')[1]) || 'bin').replace(/[^a-z0-9]/gi, '') || 'bin';
+      attachmentName = 'wa_' + mediaId.slice(-8) + '.' + ext;
+    }
+  } else if (mtype === 'button') {
+    msgText = String((m.button && m.button.text) || '');
+  } else if (mtype === 'interactive') {
+    const inter = m.interactive || {};
+    msgText = String(
+      (inter.button_reply && inter.button_reply.title) ||
+      (inter.list_reply && inter.list_reply.title) ||
+      ''
+    );
+  } else if (mtype === 'location') {
+    const loc = m.location || {};
+    msgText = 'https://maps.google.com/?q=' + String(loc.latitude || '') + ',' + String(loc.longitude || '');
+  } else if (mtype === 'reaction') {
+    const react = m.reaction || {};
+    msgText = 'Reacted ' + String(react.emoji || '');
+    replyToWamid = String(react.message_id || replyToWamid).trim();
+  } else {
+    msgText = '[' + mtype.charAt(0).toUpperCase() + mtype.slice(1) + ']';
+  }
+
+  return {
+    phone,
+    wa_name: contactsMap[phone] || '',
+    wamid,
+    direction: 'in',
+    msg_type: mtype,
+    msg_text: msgText,
+    has_media: hasMedia,
+    media_id: mediaId,
+    attachment_name: attachmentName,
+    mime_type: mimeType,
+    sha256: mediaSha256,
+    reply_to_wamid: replyToWamid,
+    is_read: 0,
+    status: 'received',
+    timestamp: tsRaw,
+    msg_timestamp: msgDt,
+    raw_json: m,
+  };
+}
+
+async function processWhatsappWebhookBackground(body) {
+  try {
+    const entries = Array.isArray(body && body.entry) ? body.entry : [];
+    const messages = [];
+    const statuses = [];
+
+    for (const entry of entries) {
+      const changes = Array.isArray(entry && entry.changes) ? entry.changes : [];
+      for (const change of changes) {
+        const val = change && change.value;
+        if (!val || typeof val !== 'object') continue;
+
+        const contactsMap = {};
+        for (const c of Array.isArray(val.contacts) ? val.contacts : []) {
+          const d = normalizeWaPhone(c && c.wa_id);
+          const cname = String((c && c.profile && c.profile.name) || '').trim();
+          if (d && cname) contactsMap[d] = cname;
+        }
+
+        for (const m of Array.isArray(val.messages) ? val.messages : []) {
+          if (!m || typeof m !== 'object') continue;
+          const parsed = parseWaIncomingMessage(m, contactsMap);
+          if (parsed) messages.push(parsed);
+        }
+
+        for (const st of Array.isArray(val.statuses) ? val.statuses : []) {
+          if (!st || typeof st !== 'object') continue;
+          const wamid = String(st.id || '').trim();
+          const status = String(st.status || '').trim().toLowerCase();
+          if (!wamid || !status) continue;
+          statuses.push({
+            wamid,
+            status,
+            is_read: status === 'read' ? 1 : 0,
+            recipient_id: normalizeWaPhone(st.recipient_id || ''),
+            timestamp: Number(st.timestamp || 0),
+            raw_json: st,
+          });
+        }
+      }
+    }
+
+    if (!messages.length && !statuses.length) {
+      console.log('[whatsappwebhook] No messages or statuses in payload');
+      return;
+    }
+
+    const wpRes = await fetch(WP_WHATSAPP_HOOK, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        source: 'node-whatsapp',
+        messages,
+        statuses,
+      }),
+    });
+    const wpText = await wpRes.text();
+    console.log(`[whatsappwebhook] Forwarded msgs=${messages.length} statuses=${statuses.length} -> WP ${wpRes.status}:`, wpText.slice(0, 200));
+  } catch (err) {
+    console.error('[whatsappwebhook] Background error:', err.message);
+  }
+}
+
+app.get(WHATSAPP_WEBHOOK_ROUTES, (req, res) => {
+  const mode = String(req.query['hub.mode'] || req.query.hub_mode || '');
+  const challenge = String(req.query['hub.challenge'] || req.query.hub_challenge || '');
+  const verifyToken = String(req.query['hub.verify_token'] || req.query.hub_verify_token || '');
+
+    if (WA_VERIFY_TOKEN && mode === 'subscribe' && verifyToken !== WA_VERIFY_TOKEN) {
+      return res.status(403).type('text/plain').send('Forbidden');
+    }
+    if (challenge !== '') {
+      return res.status(200).type('text/plain').send(challenge);
+    }
+    return res.status(200).json({ success: true, message: 'WhatsApp webhook endpoint is ready.' });
+  });
+
+app.post(WHATSAPP_WEBHOOK_ROUTES, (req, res) => {
+  res.status(200).send('EVENT_RECEIVED');
+  if (req.body && typeof req.body === 'object') {
+    runInBackground(processWhatsappWebhookBackground(req.body));
+  }
+});
+
+// Cors-friendly Meta WhatsApp media downloader fallback for browser UI
+app.get('/whatsapp-media', async (req, res) => {
+  try {
+    const mediaId = String(req.query.media_id || '').trim();
+    const authHeader = String(req.headers.authorization || '').trim();
+    const token = authHeader.replace(/^Bearer\s+/i, '').trim() || String(req.query.token || WA_TOKEN).trim();
+    if (!mediaId || !token) {
+      return res.status(400).json({ success: false, message: 'media_id and Bearer token required' });
+    }
+
+    const metaRes = await fetch('https://graph.facebook.com/v25.0/' + encodeURIComponent(mediaId), {
+      headers: { Authorization: 'Bearer ' + token },
+    });
+    const metaJson = await metaRes.json();
+    if (!metaRes.ok || !metaJson || !metaJson.url) {
+      return res.status(metaRes.status || 400).json({ success: false, message: (metaJson && metaJson.error && metaJson.error.message) || 'Media lookup failed' });
+    }
+
+    const binRes = await fetch(metaJson.url, {
+      headers: { Authorization: 'Bearer ' + token },
+    });
+    if (!binRes.ok) {
+      return res.status(binRes.status).json({ success: false, message: 'Media fetch failed' });
+    }
+    const buf = Buffer.from(await binRes.arrayBuffer());
+    const mime = metaJson.mime_type || binRes.headers.get('content-type') || 'application/octet-stream';
+    res.setHeader('Content-Type', mime);
+    res.setHeader('Cache-Control', 'private, max-age=300');
+    return res.status(200).send(buf);
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
 });
 
 const PORT = process.env.PORT || 3000;
