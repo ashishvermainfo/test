@@ -16,6 +16,7 @@ app.use(express.urlencoded({ extended: true }));
 
 // ENV: GMAIL_CLIENT_ID, GMAIL_CLIENT_SECRET, GMAIL_REFRESH_TOKEN (+ FIRESTORE_* already)
 const MY_EMAIL = 'restinfootwholesale2024@gmail.com';
+const WP_BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 const WP_HOOK = 'https://api.restinfoot.com/webhook/gmail-hook.php';
 const WP_WHATSAPP_HOOK = 'https://api.restinfoot.com/webhook/whatsapp-hook.php';
 const WA_TOKEN = 'EAAHQm8ijZBd8BTPYEk73UcwtwWZAx6F3fZCERf0tDjCZC5DeyC9WWK099iPXXPeaizMoIq9fqiZCGlZCUJf02QH3JybkmcdOv17DIis3KVT5XKg020c9iZCX21gRIc8fsfVK6q6xjUB24T7mwY2iOE8wgWT8MZAlANEpo1RZAkXw8MDrBujNidcN9OoiRGepnYKyCrwZDZD';
@@ -230,7 +231,7 @@ async function delhiveryTrackingJob(ordersIn, type) {
 
   const wpRes = await fetch(WP_DELHIVERY_HOOK, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': WP_BROWSER_UA },
     body: JSON.stringify({ orders: out, type }),
   });
   const wpBody = (await wpRes.text()).slice(0, 300);
@@ -385,7 +386,7 @@ async function amazonTrackingJob(ordersIn) {
 
   const wpRes = await fetch(WP_AMAZON_HOOK, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': WP_BROWSER_UA },
     body: JSON.stringify({ orders: out }),
   });
   console.log('[amazon-tracking] bg done tracked=', out.length, 'wp', wpRes.status, (await wpRes.text()).slice(0, 300));
@@ -467,7 +468,7 @@ async function xpressbeeTrackingJob(ordersIn) {
 
   const wpRes = await fetch(WP_XPRESSBEE_HOOK, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': WP_BROWSER_UA },
     body: JSON.stringify({ orders: out }),
   });
   console.log('[xpressbee-tracking] bg done tracked=', out.length, 'wp', wpRes.status, (await wpRes.text()).slice(0, 300));
@@ -571,7 +572,7 @@ async function tciTrackingJob(ordersIn) {
 
   const wpRes = await fetch(WP_TCI_HOOK, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': WP_BROWSER_UA },
     body: JSON.stringify({ orders: out }),
   });
   console.log('[tci-tracking] bg done tracked=', out.length, 'wp', wpRes.status, (await wpRes.text()).slice(0, 300));
@@ -727,7 +728,7 @@ async function ekartTrackingJob(ordersIn) {
   try {
     const wpRes = await fetch(WP_EKART_HOOK, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': WP_BROWSER_UA },
       body: JSON.stringify({ orders: out }),
     });
     console.log('[ekart-tracking] WP hook status', wpRes.status, (await wpRes.text()).slice(0, 300));
@@ -1052,7 +1053,7 @@ async function sendMailJob(ordersIn, type) {
 
   const wpRes = await fetch(WP_SEND_MAIL_HOOK, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': WP_BROWSER_UA },
     body: JSON.stringify({ orders: out, type }),
   });
   const wpBody = (await wpRes.text()).slice(0, 300);
@@ -1223,7 +1224,7 @@ app.post('/gmailwebhook', async (req, res) => {
     try {
       const wpRes = await fetch(WP_HOOK, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': WP_BROWSER_UA },
         body: JSON.stringify({
           source: 'node-gmail',
           emailAddress,
@@ -1819,6 +1820,15 @@ async function sendFcmNotification(payload = {}) {
   }
 
   const rawTopic = payload.topic || baseMessage.topic;
+  const hasExplicitList =
+    Array.isArray(payload.topic) ||
+    Array.isArray(baseMessage.topic) ||
+    Array.isArray(payload.topics) ||
+    Array.isArray(payload.phones) ||
+    Array.isArray(payload.users) ||
+    (Array.isArray(payload.items) && rawTopic !== 'all') ||
+    (typeof rawTopic === 'string' && rawTopic.includes(','));
+
   if (topicList.length === 0 && typeof rawTopic === 'string' && rawTopic.includes(',')) {
     topicList.push(...rawTopic.split(','));
   }
@@ -1842,15 +1852,30 @@ async function sendFcmNotification(payload = {}) {
     }
   }
 
+  // Guard: never fall back to 'all' broadcast if caller explicitly passed a target list/array that had 0 valid targets
+  if (targetTopics.size === 0 && hasExplicitList) {
+    console.warn('[FCM v1] Skipped: explicit topic/phone list had 0 valid targets (prevented accidental all-user broadcast).');
+    return {
+      success: false,
+      sent_count: 0,
+      failed_count: 0,
+      total: 0,
+      error: 'No valid target topics or phone numbers provided.',
+    };
+  }
+
   const fcmUrl = `https://fcm.googleapis.com/v1/projects/${projectId}/messages:send`;
 
-  // Case A: multiple topics provided (array or comma-separated list) -> send batch
+  // Case A: multiple topics provided (array or comma-separated list) -> send bounded batches
   if (targetTopics.size > 0) {
     const topics = Array.from(targetTopics);
-    console.log(`[FCM v1] Sending batch to ${topics.length} topics in background:`, topics);
+    console.log(`[FCM v1] Sending batch to ${topics.length} topics (sample: ${topics.slice(0, 5).join(', ')})`);
 
-    const results = [];
-    const BATCH_SIZE = 15;
+    let successCount = 0;
+    let failedCount = 0;
+    const sampleResults = [];
+    const BATCH_SIZE = 20;
+
     for (let i = 0; i < topics.length; i += BATCH_SIZE) {
       const chunk = topics.slice(i, i + BATCH_SIZE);
       const promises = chunk.map(async (t) => {
@@ -1876,18 +1901,25 @@ async function sendFcmNotification(payload = {}) {
       });
 
       const chunkResults = await Promise.all(promises);
-      results.push(...chunkResults);
+      for (const r of chunkResults) {
+        if (r.ok) successCount++;
+        else failedCount++;
+        if (sampleResults.length < 50) {
+          sampleResults.push(r);
+        }
+      }
+      if (i + BATCH_SIZE < topics.length) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
     }
 
-    const successCount = results.filter((r) => r.ok).length;
-    console.log(`[FCM v1] Sent ${successCount}/${topics.length} notifications`);
+    console.log(`[FCM v1] Sent ${successCount}/${topics.length} notifications (failed: ${failedCount})`);
     return {
       success: successCount > 0,
       sent_count: successCount,
-      failed_count: topics.length - successCount,
+      failed_count: failedCount,
       total: topics.length,
-      topics,
-      results,
+      results: sampleResults,
     };
   }
 
@@ -2180,7 +2212,7 @@ async function processWhatsappWebhookBackground(body) {
 
     const wpRes = await fetch(WP_WHATSAPP_HOOK, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': WP_BROWSER_UA },
       body: JSON.stringify({
         source: 'node-whatsapp',
         messages,
@@ -2199,14 +2231,14 @@ app.get(WHATSAPP_WEBHOOK_ROUTES, (req, res) => {
   const challenge = String(req.query['hub.challenge'] || req.query.hub_challenge || '');
   const verifyToken = String(req.query['hub.verify_token'] || req.query.hub_verify_token || '');
 
-    if (WA_VERIFY_TOKEN && mode === 'subscribe' && verifyToken !== WA_VERIFY_TOKEN) {
-      return res.status(403).type('text/plain').send('Forbidden');
-    }
-    if (challenge !== '') {
-      return res.status(200).type('text/plain').send(challenge);
-    }
-    return res.status(200).json({ success: true, message: 'WhatsApp webhook endpoint is ready.' });
-  });
+  if (WA_VERIFY_TOKEN && mode === 'subscribe' && verifyToken !== WA_VERIFY_TOKEN) {
+    return res.status(403).type('text/plain').send('Forbidden');
+  }
+  if (challenge !== '') {
+    return res.status(200).type('text/plain').send(challenge);
+  }
+  return res.status(200).json({ success: true, message: 'WhatsApp webhook endpoint is ready.' });
+});
 
 app.post(WHATSAPP_WEBHOOK_ROUTES, (req, res) => {
   res.status(200).send('EVENT_RECEIVED');
