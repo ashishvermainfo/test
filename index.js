@@ -2078,6 +2078,12 @@ app.get(PUSH_NOTIFICATION_ROUTES, (req, res) => {
 // Forwards parsed messages (with media flags/metadata) & read/delivery statuses to WP hook
 // -------------------------------------------------------------
 const WHATSAPP_WEBHOOK_ROUTES = ['/whatsappwebhook', '/whatsapp-webhook', '/whatsapp'];
+const WHATSAPP_STATUS_COLLECTION = 'whatsapp_statuses_queue';
+const WA_STATUS_RANK = { sent: 1, delivered: 2, read: 3, failed: 4 };
+
+function safeWaDocId(wamid) {
+  return String(wamid || '').trim().replace(/[\/#?%]+/g, '_');
+}
 
 function normalizeWaPhone(val) {
   let d = String(val || '').replace(/\D+/g, '');
@@ -2210,21 +2216,132 @@ async function processWhatsappWebhookBackground(body) {
       return;
     }
 
-    const wpRes = await fetch(WP_WHATSAPP_HOOK, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': WP_BROWSER_UA },
-      body: JSON.stringify({
-        source: 'node-whatsapp',
-        messages,
-        statuses,
-      }),
-    });
-    const wpText = await wpRes.text();
-    console.log(`[whatsappwebhook] Forwarded msgs=${messages.length} statuses=${statuses.length} -> WP ${wpRes.status}:`, wpText.slice(0, 200));
+    console.log(`[whatsappwebhook] Received incoming msgs=${messages.length}, statuses=${statuses.length}`);
+
+    // 1) Customer incoming messages -> direct forward to WordPress hook immediately
+    if (messages.length > 0) {
+      const wpRes = await fetch(WP_WHATSAPP_HOOK, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': WP_BROWSER_UA },
+        body: JSON.stringify({
+          source: 'node-whatsapp',
+          messages,
+          statuses: [],
+        }),
+      });
+      const wpText = await wpRes.text();
+      console.log(`[whatsappwebhook] Direct forwarded customer msgs=${messages.length} -> WP ${wpRes.status}:`, wpText.slice(0, 200));
+    }
+
+    // 2) Sent/Delivered/Read/Failed statuses -> store in mudraFirestore queue (no WP flood during bulk sends)
+    if (statuses.length > 0) {
+      const bestByWamid = new Map();
+      for (const st of statuses) {
+        const prev = bestByWamid.get(st.wamid);
+        const curRank = WA_STATUS_RANK[st.status] || 0;
+        const prevRank = prev ? (WA_STATUS_RANK[prev.status] || 0) : -1;
+        if (!prev || curRank >= prevRank) {
+          bestByWamid.set(st.wamid, st);
+        }
+      }
+
+      const savedDocIds = [];
+      for (const [wamid, st] of bestByWamid.entries()) {
+        const docId = safeWaDocId(wamid);
+        if (!docId) continue;
+        const ref = mudraFirestore.collection(WHATSAPP_STATUS_COLLECTION).doc(docId);
+        const snap = await ref.get();
+        const existingRank = snap.exists ? (WA_STATUS_RANK[(snap.data() || {}).status] || 0) : -1;
+        const newRank = WA_STATUS_RANK[st.status] || 0;
+
+        if (newRank >= existingRank) {
+          await ref.set({
+            wamid,
+            status: st.status,
+            is_read: st.is_read,
+            recipient_id: st.recipient_id,
+            timestamp: st.timestamp,
+            rank: newRank,
+            raw_json: st.raw_json,
+            queued_at_ms: Date.now(),
+          }, { merge: true });
+          savedDocIds.push(docId);
+        }
+      }
+      console.log(`[whatsappwebhook] Saved ${savedDocIds.length} status doc(s) to Firestore (${mudraServiceAccount.project_id})`);
+    }
   } catch (err) {
     console.error('[whatsappwebhook] Background error:', err.message);
   }
 }
+
+async function flushWhatsappStatusesBackground(docs, statuses) {
+  if (!docs || !docs.length || !statuses || !statuses.length) return;
+  try {
+    console.log(`[flushwhatsapp] Posting ${statuses.length} statuses to WordPress in background...`);
+    const wpRes = await fetch(WP_WHATSAPP_HOOK, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'User-Agent': WP_BROWSER_UA,
+      },
+      body: JSON.stringify({
+        source: 'node-whatsapp-sync',
+        messages: [],
+        statuses,
+      }),
+    });
+
+    const wpText = await wpRes.text();
+    console.log('[flushwhatsapp] WordPress status:', wpRes.status, wpText.substring(0, 150));
+
+    if (wpRes.ok) {
+      for (let i = 0; i < docs.length; i += 400) {
+        const batch = mudraFirestore.batch();
+        for (const doc of docs.slice(i, i + 400)) {
+          batch.delete(doc.ref);
+        }
+        await batch.commit();
+      }
+      console.log(`[flushwhatsapp] Deleted ${docs.length} status docs from Firestore (${mudraServiceAccount.project_id})`);
+    } else {
+      console.error('[flushwhatsapp] WP post failed:', wpRes.status, wpText.slice(0, 200));
+    }
+  } catch (err) {
+    console.error('[flushwhatsapp] Error in background:', err.message);
+  }
+}
+
+// Sync Hook: GET/POST /flushwhatsapp & /syncwhatsapp (with count) -> Get Firestore docs -> Post array to WP & Delete in background
+app.all(['/flushwhatsapp', '/flushwhatsapp/:count', '/syncwhatsapp', '/syncwhatsapp/:count'], async (req, res) => {
+  try {
+    const rawCount = req.query.count ?? req.params.count ?? (req.body && req.body.count);
+    const parsedCount = parseInt(rawCount, 10);
+    const limitCount = Number.isInteger(parsedCount) && parsedCount > 0 ? Math.min(500, parsedCount) : 50;
+
+    const snapshot = await mudraFirestore.collection(WHATSAPP_STATUS_COLLECTION).limit(limitCount).get();
+    if (snapshot.empty) {
+      console.log(`[flushwhatsapp] Queue empty (limit=${limitCount})`);
+      return res.status(200).json({ success: true, message: 'empty', count: 0, limit: limitCount });
+    }
+
+    const docs = snapshot.docs;
+    const statuses = docs.map((doc) => doc.data());
+
+    res.status(200).json({
+      success: true,
+      message: 'flushing in background',
+      count: docs.length,
+      limit: limitCount,
+    });
+
+    runInBackground(flushWhatsappStatusesBackground(docs, statuses));
+  } catch (err) {
+    console.error('[flushwhatsapp] Error:', err.message);
+    return res.status(200).json({ success: false, error: err.message });
+  }
+});
 
 app.get(WHATSAPP_WEBHOOK_ROUTES, (req, res) => {
   const mode = String(req.query['hub.mode'] || req.query.hub_mode || '');
